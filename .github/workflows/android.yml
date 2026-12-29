@@ -4,8 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -16,53 +14,108 @@ concurrency:
 
 jobs:
   build:
-    name: Build ARMv7 + ARM64 APK
+    name: Compilar APK (ARMv7 + ARM64)
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
-      HXCPP_COMPILE_THREADS: 2
+      HXCPP_COMPILE_THREADS: '4'
+
     steps:
-      - name: Checkout source
+      - name: Baixar codigo
         uses: actions/checkout@v4
 
-      # The current SDK command-line tools need Java 17. Lime uses Java 11 below.
-      - name: Set up Java for Android SDK tools
+      - name: Java 17 (ferramentas do SDK)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - name: Set up Android SDK
+      - name: Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install project Android SDK and NDK
-        run: sdkmanager "platforms;android-33" "build-tools;33.0.2" "ndk;21.4.7075529"
+      # build-tools 30.0.3 e a ultima com o "dx", exigido pelo Gradle do Lime 7.9
+      - name: Instalar plataforma, build-tools e NDK
+        run: sdkmanager "platforms;android-29" "build-tools;30.0.3" "ndk;21.4.7075529"
 
-      - name: Install Neko
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y neko
-          neko -version
+      - name: Java 11 (compilacao do jogo)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
 
-      - name: Install Haxe and Java from mise.toml
-        uses: jdx/mise-action@v3
+      - name: Haxe 4.2.5
+        uses: krdlab/setup-haxe@v2
+        with:
+          haxe-version: '4.2.5'
 
-      - name: Configure build environment
+      - name: Bibliotecas Haxe com versoes fixas
         shell: bash
         run: |
-          echo "JAVA_HOME=$(mise where java)" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/21.4.7075529" >> "$GITHUB_ENV"
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/haxelib"
           haxelib setup "$RUNNER_TEMP/haxelib"
+          for lib in hxcpp:4.2.1 lime:7.9.0 openfl:9.2.1 flixel:4.11.0 flixel-addons:2.11.0 flixel-ui:2.5.0 hscript:2.5.0; do
+            haxelib install "${lib%:*}" "${lib#*:}" --skip-dependencies --always --quiet
+          done
+          haxelib list
 
-      - name: Install pinned Haxe libraries
-        run: bash scripts/setup-haxelib.sh
+      - name: Corrigir problemas do port Android
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
 
-      - name: Build Android APK
-        run: bash scripts/build-android.sh
+          def trocar(arquivo, padrao, novo, vezes=1):
+              p = Path(arquivo)
+              texto, achados = re.subn(padrao, novo, p.read_text(encoding="utf-8"))
+              if achados != vezes:
+                  raise SystemExit(f"{arquivo}: esperava {vezes} trecho(s), achei {achados}: {padrao}")
+              p.write_text(texto, encoding="utf-8")
+              print(f"ok  {arquivo}  ({achados}x)")
 
-      - name: Upload installable APK
+          # 1. APK instalavel no Android 12+ e compativel com o Gradle antigo
+          trocar("Project.xml",
+                 r'target-sdk-version="33" build-sdk-version="33" build-tools-version="33\.0\.2"',
+                 'target-sdk-version="29" build-sdk-version="29" build-tools-version="30.0.3"')
+
+          # 2. O Android diferencia maiusculas: personagens das semanas 4 e 5
+          trocar("assets/preload/characters/bf-car.json",
+                 r'"characters/bfcar"', '"characters/bfCar"')
+          trocar("example_mods/characters/bfcarDARK.json",
+                 r'"characters/bfcarDARK"', '"characters/bfCarDARK"')
+          trocar("assets/preload/characters/bf-christmas.json",
+                 r'"characters/bfchristmas"', '"characters/bfChristmas"')
+          trocar("source/PlayState.hx", r'"NOTE_ASSETS"', '"NOTE_assets"', 2)
+
+          # 3. Nao gravar arquivos .txt "na area de trabalho" (fecharia o app)
+          gravacao = r'try\{\s*File\.saveContent\(path, content\);\s*\}catch\(e:Dynamic\)\{[^{}]*\}'
+          protegida = lambda m: "#if !android\n" + m.group(0) + "\n#end"
+          trocar("source/PlayState.hx", gravacao, protegida, 2)
+          trocar("source/MainMenuState.hx", gravacao, protegida, 2)
+
+          # 4. Milf pre-carrega uma imagem 16384x4096 que nunca aparece (~256 MB)
+          trocar("source/PlayState.hx",
+                 r"if \(SONG\.song\.toLowerCase\(\) == 'milf'\)(?=\s*\{\s*fireworkslol)",
+                 "if (SONG.song.toLowerCase() == 'milf' #if android && false #end)")
+          PY
+
+      - name: Dar memoria suficiente ao Gradle
+        run: |
+          mkdir -p ~/.gradle
+          echo "org.gradle.jvmargs=-Xmx4096m" >> ~/.gradle/gradle.properties
+
+      - name: Compilar APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          # O servidor do GitHub ja define uma NDK mais nova; aqui vale a 21
+          export ANDROID_SDK="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/21.4.7075529"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+          bash scripts/build-android.sh 2>&1 | tee build.log
+
+      - name: Salvar APK
         uses: actions/upload-artifact@v4
         with:
           name: DSides-Android-${{ github.run_number }}
@@ -70,3 +123,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+      - name: Salvar log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSides-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 14
